@@ -1,0 +1,97 @@
+services:
+  # Optional local Postgres container if not using Neon cloud
+  postgres:
+    image: postgres:16-alpine
+    container_name: urlshortener-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-urldb}
+      POSTGRES_USER: ${POSTGRES_USER:-urluser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-urlsecret}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-urluser} -d ${POSTGRES_DB:-urldb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Redis for fast redirect cache and buffered click tracking
+  redis:
+    image: redis:7-alpine
+    container_name: urlshortener-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    # appendonly keeps unflushed click counters across a local Redis restart
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Spring Boot Backend API
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: urlshortener-backend
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      # Database: Uses local Postgres service by default, or override with Neon URL in .env
+      NEON_JDBC_URL: ${NEON_JDBC_URL:-jdbc:postgresql://postgres:5432/urldb}
+      NEON_DIRECT_JDBC_URL: ${NEON_DIRECT_JDBC_URL:-jdbc:postgresql://postgres:5432/urldb}
+      NEON_USER: ${NEON_USER:-urluser}
+      NEON_PASSWORD: ${NEON_PASSWORD:-urlsecret}
+      # Redis
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_SSL: ${REDIS_SSL:-false}
+      # App Config
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost:80}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_CREATE: ${RATE_LIMIT_CREATE:-20}
+      RATE_LIMIT_REDIRECT: ${RATE_LIMIT_REDIRECT:-600}
+      RATE_LIMIT_API: ${RATE_LIMIT_API:-120}
+      BLOCKLIST_DOMAINS: ${BLOCKLIST_DOMAINS:-}
+      BLOCK_PRIVATE_HOSTS: ${BLOCK_PRIVATE_HOSTS:-true}
+      API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
+      FORWARD_HEADERS_STRATEGY: ${FORWARD_HEADERS_STRATEGY:-none}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health/liveness || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # React Frontend (Nginx)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8080}
+    container_name: urlshortener-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3000:80"
+
+volumes:
+  redis-data:
+  postgres-data:
